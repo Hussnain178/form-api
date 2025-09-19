@@ -1,231 +1,256 @@
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine, Column, Integer, String, Text, LargeBinary, DateTime
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
-from pydantic import BaseModel
-from typing import Optional, List
+from fastapi.responses import JSONResponse
+import sqlite3
+import base64
 import os
 from datetime import datetime
-import base64
+from typing import Optional
+import uvicorn
 
-# Database Configuration
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./forms.db")
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+app = FastAPI(title="Form API", description="Simple Form API for contact submissions")
 
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
-
-# Database Model
-class FormSubmission(Base):
-    __tablename__ = "form_submissions"
-    
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(100), nullable=False)
-    phone = Column(String(20), nullable=False)
-    field = Column(String(100), nullable=False)
-    email = Column(String(100), nullable=False)
-    message = Column(Text, nullable=True)
-    resume_filename = Column(String(255), nullable=True)
-    resume_data = Column(LargeBinary, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-Base.metadata.create_all(bind=engine)
-
-# Pydantic Response Models
-class FormResponse(BaseModel):
-    id: int
-    name: str
-    phone: str
-    field: str
-    email: str
-    message: Optional[str]
-    resume_filename: Optional[str]
-    has_resume: bool
-    created_at: datetime
-    
-    class Config:
-        from_attributes = True
-
-class SubmissionResponse(BaseModel):
-    message: str
-    id: int
-    submitted_at: datetime
-
-# FastAPI App
-app = FastAPI(
-    title="Form Submission API",
-    description="Backend API for form submissions with file uploads",
-    version="1.0.0"
-)
-
-# CORS Configuration
+# Enable CORS for all domains (adjust as needed for production)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure this for production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Database Dependency
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+# Database setup
+DATABASE_URL = "forms.db"
 
-# API Endpoints
-@app.get("/", tags=["Health"])
-async def health_check():
-    return {"status": "API is running", "timestamp": datetime.utcnow()}
 
-@app.post("/api/submit", response_model=SubmissionResponse, tags=["Forms"])
+def init_db():
+    """Initialize the database with forms table"""
+    conn = sqlite3.connect(DATABASE_URL)
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS forms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            field TEXT NOT NULL,
+            email TEXT NOT NULL,
+            message TEXT,
+            resume_data TEXT,
+            resume_filename TEXT,
+            resume_content_type TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    conn.commit()
+    conn.close()
+
+
+# Initialize database on startup
+init_db()
+
+
+@app.get("/")
+async def root():
+    """Root endpoint"""
+    return {"message": "Form API is running!", "status": "healthy"}
+
+
+@app.post("/submit-form")
 async def submit_form(
-    name: str = Form(..., description="Full name"),
-    phone: str = Form(..., description="Phone number"),
-    field: str = Form(..., description="Professional field"),
-    email: str = Form(..., description="Email address"),
-    message: Optional[str] = Form(None, description="Optional message"),
-    resume: Optional[UploadFile] = File(None, description="Resume file (PDF, DOC, DOCX)")
+        name: str = Form(...),
+        phone: str = Form(...),
+        field: str = Form(...),
+        email: str = Form(...),
+        message: str = Form(...),
+        resume: Optional[UploadFile] = File(None)
 ):
     """Submit a new form with optional resume file"""
-    
-    db = SessionLocal()
+
     try:
-        # Handle file upload
+        # Handle resume file if provided
         resume_data = None
         resume_filename = None
-        
-        if resume:
-            # Validate file type
-            allowed_types = ['application/pdf', 'application/msword', 
-                           'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
-            
-            if resume.content_type not in allowed_types:
-                raise HTTPException(status_code=400, detail="Only PDF, DOC, and DOCX files are allowed")
-            
-            # Read file data
-            resume_data = await resume.read()
-            resume_filename = resume.filename
-            
-            # File size limit (5MB)
-            if len(resume_data) > 5 * 1024 * 1024:
-                raise HTTPException(status_code=400, detail="File size must be less than 5MB")
-        
-        # Create form submission
-        form_submission = FormSubmission(
-            name=name,
-            phone=phone,
-            field=field,
-            email=email,
-            message=message,
-            resume_filename=resume_filename,
-            resume_data=resume_data
-        )
-        
-        db.add(form_submission)
-        db.commit()
-        db.refresh(form_submission)
-        
-        return SubmissionResponse(
-            message="Form submitted successfully",
-            id=form_submission.id,
-            submitted_at=form_submission.created_at
-        )
-        
-    except HTTPException:
-        db.rollback()
-        raise
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"Error submitting form: {str(e)}")
-    finally:
-        db.close()
+        resume_content_type = None
 
-@app.get("/api/forms", response_model=List[FormResponse], tags=["Forms"])
-async def get_all_forms(db: Session = Depends(get_db)):
-    """Get all form submissions (without file data)"""
-    
+        if resume:
+            # Read file content and encode as base64
+            file_content = await resume.read()
+            resume_data = base64.b64encode(file_content).decode('utf-8')
+            resume_filename = resume.filename
+            resume_content_type = resume.content_type
+
+            # Basic file size check (5MB limit for free tier)
+            if len(file_content) > 5 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="File too large. Maximum size is 5MB.")
+
+        # Save to database
+        conn = sqlite3.connect(DATABASE_URL)
+        cursor = conn.cursor()
+
+        cursor.execute('''
+            INSERT INTO forms (name, phone, field, email, message, resume_data, resume_filename, resume_content_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (name, phone, field, email, message, resume_data, resume_filename, resume_content_type))
+
+        form_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+
+        return {
+            "message": "Form submitted successfully!",
+            "form_id": form_id,
+            "status": "success"
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error submitting form: {str(e)}")
+
+
+@app.get("/forms")
+async def get_all_forms():
+    """Get all submitted forms"""
+
     try:
-        forms = db.query(FormSubmission).order_by(FormSubmission.created_at.desc()).all()
-        
-        return [
-            FormResponse(
-                id=form.id,
-                name=form.name,
-                phone=form.phone,
-                field=form.field,
-                email=form.email,
-                message=form.message,
-                resume_filename=form.resume_filename,
-                has_resume=form.resume_data is not None,
-                created_at=form.created_at
-            ) for form in forms
-        ]
-        
+        conn = sqlite3.connect(DATABASE_URL)
+        conn.row_factory = sqlite3.Row  # This enables column access by name
+        cursor = conn.cursor()
+
+        cursor.execute('''
+            SELECT id, name, phone, field, email, message, resume_filename, 
+                   resume_content_type, created_at
+            FROM forms
+            ORDER BY created_at DESC
+        ''')
+
+        forms = []
+        for row in cursor.fetchall():
+            form_dict = dict(row)
+            forms.append(form_dict)
+
+        conn.close()
+
+        return {
+            "forms": forms,
+            "count": len(forms),
+            "status": "success"
+        }
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching forms: {str(e)}")
 
-@app.get("/api/forms/{form_id}/download", tags=["Forms"])
-async def download_resume(form_id: int, db: Session = Depends(get_db)):
-    """Download resume file for a specific form submission"""
-    
-    try:
-        form = db.query(FormSubmission).filter(FormSubmission.id == form_id).first()
-        
-        if not form:
-            raise HTTPException(status_code=404, detail="Form not found")
-        
-        if not form.resume_data:
-            raise HTTPException(status_code=404, detail="No resume file found")
-        
-        # Return file as base64 encoded data
-        file_b64 = base64.b64encode(form.resume_data).decode('utf-8')
-        
-        return {
-            "filename": form.resume_filename,
-            "file_data": file_b64,
-            "content_type": "application/octet-stream"
-        }
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error downloading file: {str(e)}")
 
-# Optional: Get single form by ID
-@app.get("/api/forms/{form_id}", response_model=FormResponse, tags=["Forms"])
-async def get_form_by_id(form_id: int, db: Session = Depends(get_db)):
-    """Get a specific form submission by ID"""
-    
+@app.get("/forms/{form_id}")
+async def get_form_by_id(form_id: int):
+    """Get a specific form by ID"""
+
     try:
-        form = db.query(FormSubmission).filter(FormSubmission.id == form_id).first()
-        
-        if not form:
+        conn = sqlite3.connect(DATABASE_URL)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        cursor.execute('''
+            SELECT * FROM forms WHERE id = ?
+        ''', (form_id,))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        if not row:
             raise HTTPException(status_code=404, detail="Form not found")
-        
-        return FormResponse(
-            id=form.id,
-            name=form.name,
-            phone=form.phone,
-            field=form.field,
-            email=form.email,
-            message=form.message,
-            resume_filename=form.resume_filename,
-            has_resume=form.resume_data is not None,
-            created_at=form.created_at
-        )
-        
+
+        form_dict = dict(row)
+
+        # Don't include resume_data in the response by default (too large)
+        # But indicate if resume exists
+        form_dict['has_resume'] = bool(form_dict.get('resume_data'))
+        if 'resume_data' in form_dict:
+            del form_dict['resume_data']
+
+        return {
+            "form": form_dict,
+            "status": "success"
+        }
+
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching form: {str(e)}")
 
+
+@app.get("/forms/{form_id}/resume")
+async def download_resume(form_id: int):
+    """Download resume file for a specific form"""
+
+    try:
+        conn = sqlite3.connect(DATABASE_URL)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        cursor.execute('''
+            SELECT resume_data, resume_filename, resume_content_type 
+            FROM forms WHERE id = ?
+        ''', (form_id,))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        if not row or not row['resume_data']:
+            raise HTTPException(status_code=404, detail="Resume not found for this form")
+
+        # Decode base64 data
+        file_data = base64.b64decode(row['resume_data'])
+
+        return JSONResponse(
+            content={
+                "filename": row['resume_filename'],
+                "content_type": row['resume_content_type'],
+                "data": row['resume_data'],  # base64 encoded
+                "status": "success"
+            }
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error downloading resume: {str(e)}")
+
+
+@app.delete("/forms/{form_id}")
+async def delete_form(form_id: int):
+    """Delete a specific form"""
+
+    try:
+        conn = sqlite3.connect(DATABASE_URL)
+        cursor = conn.cursor()
+
+        cursor.execute('DELETE FROM forms WHERE id = ?', (form_id,))
+
+        if cursor.rowcount == 0:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Form not found")
+
+        conn.commit()
+        conn.close()
+
+        return {
+            "message": f"Form {form_id} deleted successfully",
+            "status": "success"
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error deleting form: {str(e)}")
+
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint for monitoring"""
+    return {"status": "healthy", "timestamp": datetime.now().isoformat()}
+
+
 if __name__ == "__main__":
-    import uvicorn
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run("main:app", host="0.0.0.0", port=port)
